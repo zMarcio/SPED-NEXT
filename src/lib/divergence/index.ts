@@ -129,7 +129,7 @@ export function detectarDivergencias(lotes: Lote[]): DivergenciaResult {
   const todosItens = lotes.flatMap((l) => l.itens);
 
   const itens: DivergenciaItem[] = kardex.items
-    .filter((row) => row.saldoFinal < 0 && row.isConsumo === 'N')
+    .filter((row) => row.saldoFinal < -0.001 && row.isConsumo === 'N')
     .map((row) => {
       let mesesExcedentes = mesesMap.get(row.codigo) || '';
 

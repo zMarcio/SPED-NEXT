@@ -47,6 +47,13 @@ export function tokenize(str: string): string[] {
 }
 
 /**
+ * Verifica se o código contém prefixo REF.
+ */
+function hasRefPrefix(codigo: string): boolean {
+  return /^REF[- ]?\d/i.test(String(codigo || ''));
+}
+
+/**
  * Calcula score composto para matching (0-95 pontos).
  *
  * | Critério | Máximo |
@@ -55,9 +62,11 @@ export function tokenize(str: string): string[] {
  * | NCM      | 25     |
  * | Código   | 20     |
  * | Preço    | 15     |
+ *
+ * REGRA: Se o código original (extra.cProd) tem REF-, o código normalizado DEVE ser igual.
  */
 function calcularScore(
-  exitItem: { nome: string; codigo: string; ncm: string; preco: number },
+  exitItem: { nome: string; codigo: string; ncm: string; preco: number; codigoOriginal?: string },
   invItem: InventoryItem
 ): ScoreMatching {
   const exitNome = normalizeText(exitItem.nome);
@@ -68,6 +77,12 @@ function calcularScore(
   const invNcm = String(invItem.ncm || '').replace(/\D/g, '');
   const exitPreco = exitItem.preco;
   const invPreco = invItem.valorUnitario;
+
+  // REGRA: Se o código original tem REF-, o código normalizado DEVE ser igual
+  const codigoOriginal = exitItem.codigoOriginal || exitItem.codigo;
+  if (hasRefPrefix(codigoOriginal) && exitCode !== invCode) {
+    return { nome: 0, ncm: 0, codigo: 0, preco: 0, total: 0 };
+  }
 
   // 1. NOME (35 pontos) — só match exato pontua
   let scoreNome = 0;
@@ -126,6 +141,7 @@ export function findInventoryMatches(exitItem: Item, inventoryItems: InventoryIt
         codigo: exitItem.codigo,
         ncm: exitItem.extra?.ncm || '',
         preco: exitPreco,
+        codigoOriginal: exitItem.extra?.cProd,
       },
       invItem
     );

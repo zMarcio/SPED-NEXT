@@ -148,4 +148,75 @@ describe('Matching Module', () => {
       expect(isGoodMatch(0)).toBe(false);
     });
   });
+
+  describe('REF code matching', () => {
+    it('should NOT match items with different REF codes even if name matches', () => {
+      // Simula XML parser: código normalizado + original em extra.cProd
+      const exitItem: Item = {
+        nome: 'BOLSA FEMININA DE MAO DE MATERIAL TEXTIL 100% POLIESTER',
+        codigo: '23406',
+        valorUnitario: 4.20,
+        valorTotal: 504,
+        quantidade: 120,
+        periodo: 'NOV/2024',
+        origem: 'XML',
+        extra: { ncm: '42022220', cProd: 'REF-23406' },
+      };
+
+      const inventoryItems: InventoryItem[] = [
+        {
+          codigo: '23405',
+          nome: 'BOLSA FEMININA DE MAO DE MATERIAL TEXTIL 100% POLIESTER',
+          disponivel: 80,
+          ncm: '42022220',
+          unidade: 'UN',
+          valorUnitario: 4.20,
+        },
+        {
+          codigo: '23406',
+          nome: 'BOLSA FEMININA DE MAO DE MATERIAL TEXTIL 100% POLIESTER',
+          disponivel: 120,
+          ncm: '42022220',
+          unidade: 'UN',
+          valorUnitario: 4.20,
+        },
+      ];
+
+      const matches = findInventoryMatches(exitItem, inventoryItems);
+
+      // Should only match REF-23406, NOT REF-23405
+      const goodMatches = matches.filter((m) => isGoodMatch(m.score));
+      expect(goodMatches).toHaveLength(1);
+      expect(goodMatches[0].item.codigo).toBe('23406');
+    });
+
+    it('should match items with same REF code', () => {
+      const exitItem: Item = {
+        nome: 'BOLSA FEMININA',
+        codigo: '23406',
+        valorUnitario: 4.20,
+        valorTotal: 504,
+        quantidade: 120,
+        periodo: 'NOV/2024',
+        origem: 'XML',
+        extra: { ncm: '42022220', cProd: 'REF-23406' },
+      };
+
+      const inventoryItems: InventoryItem[] = [
+        {
+          codigo: '23406',
+          nome: 'BOLSA FEMININA DE MAO DE MATERIAL TEXTIL 100% POLIESTER',
+          disponivel: 120,
+          ncm: '42022220',
+          unidade: 'UN',
+          valorUnitario: 4.20,
+        },
+      ];
+
+      const matches = findInventoryMatches(exitItem, inventoryItems);
+      const goodMatches = matches.filter((m) => isGoodMatch(m.score));
+      expect(goodMatches).toHaveLength(1);
+      expect(goodMatches[0].item.codigo).toBe('23406');
+    });
+  });
 });

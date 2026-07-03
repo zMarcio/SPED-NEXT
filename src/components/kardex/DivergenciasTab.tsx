@@ -13,7 +13,8 @@ import { DataTable } from '@/components/ui/DataTable';
 import { KpiCards } from '@/components/ui/KpiCards';
 import { FilterBar } from '@/components/ui/FilterBar';
 import { exportCsv } from '@/lib/utils/csv';
-import type { ColConfig, DivergenciaItem, Lote, Item } from '@/types';
+import { findInventoryMatches, isGoodMatch } from '@/lib/matching';
+import type { ColConfig, DivergenciaItem, Lote, Item, InventoryItem } from '@/types';
 
 const COLUNAS: ColConfig[] = [
   { key: 'nome', label: 'Descrição', noSum: true },
@@ -168,16 +169,23 @@ interface TimelineRow {
   saldoAcumulado: number;
 }
 
+function normalizarCodigo(codigo: string): string {
+  let c = String(codigo || '').trim();
+  c = c.replace(/^REF[- ]?/i, '');
+  c = c.replace(/^0+/, '') || c;
+  return c;
+}
+
 function buildTimeline(item: DivergenciaItem, lotes: Lote[]): TimelineRow[] {
-  // Coletar itens com nomeArquivo do lote para exibição
+  // Coletar itens com nomeArquivo do lote
   const inicial = lotes.filter((l) => l.tipo === 'estoque_inicial_sped').flatMap((l) =>
-    l.itens.map((it) => ({ ...it, nomeArquivo: l.nomeArquivo, codigoOriginal: it.codigo }))
+    l.itens.map((it) => ({ ...it, nomeArquivo: l.nomeArquivo }))
   );
   const entradas = lotes.filter((l) => l.tipo === 'entrada_sped' || l.tipo === 'entrada_xml').flatMap((l) =>
-    l.itens.map((it) => ({ ...it, nomeArquivo: l.nomeArquivo, codigoOriginal: it.codigo }))
+    l.itens.map((it) => ({ ...it, nomeArquivo: l.nomeArquivo }))
   );
   const saidas = lotes.filter((l) => l.tipo === 'saida_xml').flatMap((l) =>
-    l.itens.map((it) => ({ ...it, nomeArquivo: l.nomeArquivo, codigoOriginal: it.codigo }))
+    l.itens.map((it) => ({ ...it, nomeArquivo: l.nomeArquivo }))
   );
 
   const timeline = new Map<string, { entradas: number; itensEntrada: Set<string>; saidas: number; itensSaida: Set<string> }>();
@@ -190,9 +198,9 @@ function buildTimeline(item: DivergenciaItem, lotes: Lote[]): TimelineRow[] {
     return timeline.get(p)!;
   }
 
-  // Adicionar entradas
+  // Adicionar entradas (匹配 direto por código)
   for (const it of [...inicial, ...entradas]) {
-    if (String(it.codigo ?? '') === item.codigo) {
+    if (normalizarCodigo(String(it.codigo ?? '')) === item.codigo) {
       const t = ensurePeriodo(it.periodo);
       t.entradas += parseNum(it.quantidade);
       const tituloNota = it.nomeArquivo
@@ -205,19 +213,96 @@ function buildTimeline(item: DivergenciaItem, lotes: Lote[]): TimelineRow[] {
     }
   }
 
-  // Adicionar saídas — usar nome do arquivo como título da NF
+  // Construir lista de inventário para matching (mesmo padrão do Kardex)
+  const disponivelMap = new Map<string, number>();
+  for (const it of [...inicial, ...entradas]) {
+    const code = normalizarCodigo(String(it.codigo ?? ''));
+    disponivelMap.set(code, (disponivelMap.get(code) || 0) + parseNum(it.quantidade));
+  }
+
+  const inventoryList: InventoryItem[] = [];
+  const seen = new Set<string>();
+  for (const it of [...inicial, ...entradas]) {
+    const code = normalizarCodigo(String(it.codigo ?? ''));
+    if (seen.has(code)) continue;
+    seen.add(code);
+    const disp = disponivelMap.get(code) || 0;
+    if (disp > 0) {
+      inventoryList.push({
+        codigo: code,
+        nome: it.nome,
+        disponivel: disp,
+        ncm: it.extra?.ncm || '',
+        unidade: it.extra?.unidade || '',
+        valorUnitario: parseNum(it.valorUnitario) || 0,
+      });
+    }
+  }
+
+  // Processar saídas com matching por similaridade (mesmo padrão do Kardex)
   for (const it of saidas) {
-    if (String(it.codigo ?? '') === item.codigo) {
-      const t = ensurePeriodo(it.periodo);
-      t.saidas += parseNum(it.quantidade);
-      // Título da NF: nome do arquivo XML (últimos 4 dígitos antes de .xml)
-      const tituloNF = it.nomeArquivo
-        ? it.nomeArquivo.replace(/\.xml$/i, '').slice(-4)
-        : '';
-      const displaySaida = tituloNF
-        ? `${it.nome} (${it.codigo}) — NF: ${tituloNF}`
-        : `${it.nome} (${it.codigo})`;
-      t.itensSaida.add(displaySaida);
+    const exitQty = parseNum(it.quantidade);
+    const exitPeriodo = it.periodo || 'Sem período';
+    const itemCodigo = normalizarCodigo(String(it.codigo ?? ''));
+
+    const matches = findInventoryMatches(it, inventoryList);
+
+    const matchedByCode = new Map<string, { item: InventoryItem; totalScore: number }>();
+    for (const m of matches) {
+      if (!isGoodMatch(m.score)) continue;
+      if (!matchedByCode.has(m.item.codigo)) {
+        matchedByCode.set(m.item.codigo, { item: m.item, totalScore: 0 });
+      }
+      matchedByCode.get(m.item.codigo)!.totalScore += m.score;
+    }
+
+    const candidates = Array.from(matchedByCode.values());
+
+    // Título da NF
+    const tituloNF = it.nomeArquivo
+      ? it.nomeArquivo.replace(/\.xml$/i, '').slice(-4)
+      : '';
+    const displaySaida = tituloNF
+      ? `${it.nome} (${itemCodigo}) — NF: ${tituloNF}`
+      : `${it.nome} (${itemCodigo})`;
+
+    if (candidates.length > 1) {
+      // Distribuição proporcional — só adicionar se distribuído para o item atual
+      const totalDisp = candidates.reduce((s, c) => s + c.item.disponivel, 0);
+      if (totalDisp > 0) {
+        let restante = exitQty;
+        for (let i = 0; i < candidates.length; i++) {
+          const c = candidates[i];
+          const isUltimo = i === candidates.length - 1;
+          const share = isUltimo
+            ? restante
+            : Math.round((c.item.disponivel / totalDisp) * exitQty * 100) / 100;
+          restante -= share;
+          c.item.disponivel -= share;
+
+          // Só adicionar ao timeline se for para o item sendo visualizado
+          if (c.item.codigo === item.codigo) {
+            const t = ensurePeriodo(exitPeriodo);
+            t.saidas += share;
+            t.itensSaida.add(displaySaida);
+          }
+        }
+      }
+    } else if (candidates.length === 1) {
+      candidates[0].item.disponivel -= exitQty;
+      // Só adicionar se for para o item sendo visualizado
+      if (candidates[0].item.codigo === item.codigo) {
+        const t = ensurePeriodo(exitPeriodo);
+        t.saidas += exitQty;
+        t.itensSaida.add(displaySaida);
+      }
+    } else {
+      // Sem match — só adicionar se o código bater
+      if (itemCodigo === item.codigo) {
+        const t = ensurePeriodo(exitPeriodo);
+        t.saidas += exitQty;
+        t.itensSaida.add(displaySaida);
+      }
     }
   }
 
@@ -254,19 +339,38 @@ function DetailPanel({ item, lotes, onClose }: { item: DivergenciaItem; lotes: L
   const totalEntradas = item.qtdInicial + item.qtdEntradas;
   const totalSaidas = item.qtdSaidas;
 
-  // Referências de documentos
-  const kardexItem = lotes
-    .filter((l) => l.tipo === 'saida_xml')
-    .flatMap((l) => l.itens)
-    .find((it) => String(it.codigo ?? '') === item.codigo);
+  // Coletar NFs únicas de saída
+  const nfsSaida = useMemo(() => {
+    const nfs = new Set<string>();
+    for (const row of timeline) {
+      for (const nf of row.itensSaida) {
+        const match = nf.match(/NF:\s*(\d+)/);
+        if (match) nfs.add(match[1]);
+      }
+    }
+    return Array.from(nfs).sort();
+  }, [timeline]);
+
+  // Coletar Docs únicos de entrada
+  const docsEntrada = useMemo(() => {
+    const docs = new Set<string>();
+    for (const row of timeline) {
+      for (const doc of row.itensEntrada) {
+        const match = doc.match(/Doc:\s*(\d+)/);
+        if (match) docs.add(match[1]);
+      }
+    }
+    return Array.from(docs).sort();
+  }, [timeline]);
 
   return (
     <div className="bg-surface border border-border rounded-xl animate-slide-down">
       {/* Header */}
       <div className="px-5 py-4 border-b border-border flex items-center justify-between">
-        <h3 className="text-lg font-semibold text-foreground">
-          {item.nome} (Cód: {item.codigo})
-        </h3>
+        <div>
+          <h3 className="text-lg font-semibold text-foreground">{item.nome}</h3>
+          <p className="text-xs text-muted">Código: {item.codigo}</p>
+        </div>
         <button onClick={onClose} className="text-muted hover:text-foreground cursor-pointer text-xl">
           ×
         </button>
@@ -296,7 +400,7 @@ function DetailPanel({ item, lotes, onClose }: { item: DivergenciaItem; lotes: L
         </div>
       </div>
 
-      {/* Referências de documentos */}
+      {/* Referências */}
       <div className="px-5 py-3 border-b border-border bg-surface-hover text-sm">
         <div className="flex flex-wrap gap-4">
           {item.mesesExcedentes && (
@@ -305,12 +409,31 @@ function DetailPanel({ item, lotes, onClose }: { item: DivergenciaItem; lotes: L
               <span className="text-danger">{item.mesesExcedentes}</span>
             </span>
           )}
+          {nfsSaida.length > 0 && (
+            <span>
+              <strong className="text-muted">NFs Saída:</strong>{' '}
+              <span className="text-foreground">{nfsSaida.join(', ')}</span>
+            </span>
+          )}
+          {docsEntrada.length > 0 && (
+            <span>
+              <strong className="text-muted">Docs Entrada:</strong>{' '}
+              <span className="text-foreground">{docsEntrada.join(', ')}</span>
+            </span>
+          )}
         </div>
       </div>
 
       {/* Timeline */}
       <div className="px-5 py-4">
-        <h4 className="text-sm font-semibold text-muted uppercase mb-3">Timeline por Período</h4>
+        <div className="flex items-center gap-2 mb-3">
+          <h4 className="text-sm font-semibold text-muted uppercase">Timeline por Período</h4>
+          {nfsSaida.length > 0 && (
+            <span className="text-xs text-muted">
+              — NFs: {nfsSaida.join(', ')}
+            </span>
+          )}
+        </div>
         {timeline.length === 0 ? (
           <p className="text-sm text-muted text-center py-4">Nenhum dado de período encontrado.</p>
         ) : (
@@ -320,9 +443,7 @@ function DetailPanel({ item, lotes, onClose }: { item: DivergenciaItem; lotes: L
                 <tr className="bg-surface-hover border-b border-border">
                   <th className="px-3 py-2 text-left font-semibold text-muted">Período</th>
                   <th className="px-3 py-2 text-right font-semibold text-muted">Entradas</th>
-                  <th className="px-3 py-2 text-left font-semibold text-muted">Item Entrada</th>
                   <th className="px-3 py-2 text-right font-semibold text-muted">Saídas</th>
-                  <th className="px-3 py-2 text-left font-semibold text-muted">Item Saída</th>
                   <th className="px-3 py-2 text-right font-semibold text-muted">Saldo Acumulado</th>
                 </tr>
               </thead>
@@ -333,14 +454,8 @@ function DetailPanel({ item, lotes, onClose }: { item: DivergenciaItem; lotes: L
                     <td className="px-3 py-2 text-right text-success">
                       {row.entradas > 0 ? `+${row.entradas.toLocaleString('pt-BR')}` : '—'}
                     </td>
-                    <td className="px-3 py-2 text-xs text-muted">
-                      {row.itensEntrada.length > 0 ? row.itensEntrada.join(', ') : '—'}
-                    </td>
                     <td className="px-3 py-2 text-right text-warning">
                       {row.saidas > 0 ? `-${row.saidas.toLocaleString('pt-BR')}` : '—'}
-                    </td>
-                    <td className="px-3 py-2 text-xs text-muted">
-                      {row.itensSaida.length > 0 ? row.itensSaida.join(', ') : '—'}
                     </td>
                     <td className={`px-3 py-2 text-right font-semibold ${
                       row.saldoAcumulado < 0 ? 'text-danger' : 'text-success'

@@ -56,7 +56,7 @@ export function ConfrontoTab() {
     const totalSaidas = itemsFiltrados.reduce((acc, it) => acc + it.qtdSaidas, 0);
     const totalSaldo = itemsFiltrados.reduce((acc, it) => acc + it.saldoFinal, 0);
     const totalValor = itemsFiltrados.reduce((acc, it) => acc + it.valorTotal, 0);
-    const negativos = itemsFiltrados.filter((it) => it.saldoFinal < 0 && it.isConsumo === 'N').length;
+    const negativos = itemsFiltrados.filter((it) => it.saldoFinal < -0.001 && it.isConsumo === 'N').length;
 
     return [
       { label: 'Total Itens', value: totalItens, color: 'primary' as const },
